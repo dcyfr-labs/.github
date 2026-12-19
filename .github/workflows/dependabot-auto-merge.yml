@@ -117,7 +117,7 @@ jobs:
     steps:
       - name: Fetch Dependabot metadata
         id: meta
-        uses: dependabot/fetch-metadata@v3
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           github-token: ${{ github.token }}
 
@@ -214,6 +214,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REPO: ${{ github.repository }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           MERGE_METHOD: ${{ inputs.merge-method }}
@@ -345,12 +346,24 @@ jobs:
           gh pr review --approve "$PR_URL" || echo "approve skipped (non-fatal)"
 
           # 1) Native auto-merge: GitHub merges once the required checks pass.
-          if out="$(merge_with_retry --auto --"$MERGE_METHOD")"; then
+          #    --match-head-commit arms it only for the head this run
+          #    examined, so a commit pushed after the run started is never
+          #    armed under this run's verdict.
+          if out="$(merge_with_retry --auto --"$MERGE_METHOD" --match-head-commit "$HEAD_SHA")"; then
             echo "$out"
             echo "Native auto-merge armed - GitHub merges once required checks pass."
             exit 0
           fi
           echo "$out"
+
+          # The head moved after this run started, so arming was refused. The
+          # run for the new head decides; do not fall through to a direct
+          # merge or to polling here.
+          head_now="$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid 2>/dev/null || true)"
+          if [ -n "$head_now" ] && [ "$head_now" != "$HEAD_SHA" ]; then
+            echo "::notice::PR head moved to ${head_now} after this run started (it examined ${HEAD_SHA}) - not arming; the run for the new head decides."
+            exit 0
+          fi
 
           # 2) Already green: GitHub rejects --auto with "clean status" - merge now.
           if grep -qi 'clean status' <<<"$out"; then
@@ -439,3 +452,41 @@ jobs:
           fi
           echo "::notice::Left for manual review: ${reason}."
           exit 0
+
+  # Someone other than Dependabot pushed to a Dependabot PR. GitHub keeps
+  # auto-merge armed when the pusher has write access, and would merge their
+  # commit too once the required checks pass, so take auto-merge back: that PR
+  # now needs a person.
+  #
+  # DORMANT WITH TODAY'S CALLERS. Every caller gates its job on
+  # `github.actor == 'dependabot[bot]'`, so a push by anyone else never calls
+  # this workflow and this job never starts. It takes effect in a repo whose
+  # caller gates on the PR author instead:
+  #   if: ${{ github.event.pull_request.user.login == 'dependabot[bot]' }}
+  # The auto-merge job above still runs only for the Dependabot actor. Needs
+  # only `pull-requests: write`, which every caller already grants.
+  disarm:
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.user.login == 'dependabot[bot]' && github.actor != 'dependabot[bot]' }}
+    steps:
+      - name: Disable auto-merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -uo pipefail
+          armed="$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null' 2>/dev/null || echo unknown)"
+          case "$armed" in
+            true)
+              if gh pr merge --disable-auto "$PR_URL"; then
+                echo "::notice::${ACTOR} pushed to this Dependabot PR: auto-merge disabled."
+              else
+                echo "::error::${ACTOR} pushed to this Dependabot PR and auto-merge could not be disabled - disable it by hand."
+                exit 1
+              fi ;;
+            false) echo "Auto-merge is not armed - nothing to do." ;;
+            *)
+              echo "::error::Could not read the PR's auto-merge state - check it by hand."
+              exit 1 ;;
+          esac
