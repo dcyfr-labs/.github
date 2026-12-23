@@ -103,9 +103,11 @@ on:
         type: string
         default: needs-review
 
-permissions:
-  contents: write
-  pull-requests: write
+# No `permissions` block on purpose: each job runs with exactly what the calling
+# job grants. A block here can only take away from that grant, and one listing
+# only the two write scopes left the private callers unable to read checks.
+# Every caller must grant `contents: write` and `pull-requests: write`. A private
+# caller must also grant `checks: read`, `statuses: read` and `actions: read`.
 
 jobs:
   auto-merge:
@@ -235,9 +237,29 @@ jobs:
           # caller or the reusable name), one per line. gh pr checks aggregates BOTH
           # Actions check-runs AND commit statuses (e.g. SonarCloud quality gate,
           # Socket Security). bucket in pass|fail|pending|skipping|cancel.
+          # With --json, gh exits 0 whatever the buckets are (exit 1 for failed
+          # and 8 for pending apply only without it), so a non-zero exit is a
+          # read error. That, or a list with no other check in it, returns 1
+          # with the reason on stderr: it is never "CI still running".
           check_buckets() {
-            gh pr checks "$PR_URL" --json name,bucket,workflow \
-              --jq '.[] | select((.workflow // "") | startswith("Dependabot auto-merge") | not) | .bucket' 2>/dev/null || true
+            local out
+            if ! out="$(gh pr checks "$PR_URL" --json name,bucket,workflow \
+              --jq '.[] | select((.workflow // "") | startswith("Dependabot auto-merge") | not) | .bucket')"; then
+              echo "gh pr checks failed (its error is above)." >&2
+              return 1
+            fi
+            if [ -z "$out" ]; then
+              echo "gh pr checks listed no check other than this workflow's own." >&2
+              return 1
+            fi
+            printf '%s\n' "$out"
+          }
+
+          # Hands off a PR whose checks could not be read.
+          exit_unreadable() {
+            echo "::warning::Could not read checks; the token probably lacks checks: read (private callers must grant checks, statuses and actions: read). Not merging."
+            echo "review=could not read checks" >> "$GITHUB_OUTPUT"
+            exit 0
           }
 
           # `gh pr merge` with the given flags. Sweep's re-runs race each other,
@@ -327,7 +349,7 @@ jobs:
           # withholds, exactly like the age cooldown, and sweep re-runs it later.
           if [ "$required" -eq 0 ]; then
             echo "No required status checks on '${BASE_REF}' - merging only on finished, green CI."
-            buckets="$(check_buckets)"
+            buckets="$(check_buckets)" || exit_unreadable
             if grep -qE '^(fail|cancel)$' <<<"$buckets"; then
               echo "::notice::Checks failed or were cancelled - leaving PR for manual review."
               echo "review=checks failed or were cancelled" >> "$GITHUB_OUTPUT"
@@ -380,7 +402,7 @@ jobs:
           echo "Native auto-merge unavailable - falling back to check polling."
           deadline=$(( $(date +%s) + TIMEOUT_MIN * 60 ))
           while :; do
-            buckets="$(check_buckets)"
+            buckets="$(check_buckets)" || buckets=""
             if [ -n "$buckets" ]; then
               if grep -qE '^(fail|cancel)$' <<<"$buckets"; then
                 echo "::notice::Required checks failed or were cancelled - leaving PR for manual review."
@@ -394,6 +416,7 @@ jobs:
               fi
             fi
             if [ "$(date +%s)" -ge "$deadline" ]; then
+              [ -n "$buckets" ] || exit_unreadable
               echo "::notice::Timed out waiting for checks - leaving PR for manual review."
               echo "review=timed out waiting for checks" >> "$GITHUB_OUTPUT"
               exit 0
