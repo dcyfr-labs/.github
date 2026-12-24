@@ -42,7 +42,7 @@ name: Dependabot auto-merge (reusable)
 #
 # Sweep mode used to live here as a second job, and its `gh run rerun` call
 # needed `actions: write`. A reusable workflow may not request more permission
-# than its caller grants, and every caller in the org grants exactly
+# than its caller grants, and every caller in the org then granted exactly
 # `contents: write` + `pull-requests: write` - so from the moment sweep landed
 # (#6, 2026-08-27) EVERY call of this workflow died at `startup_failure` before
 # running a single step. Not a failing check: no check at all. The PR just sat
@@ -55,14 +55,19 @@ name: Dependabot auto-merge (reusable)
 # split: sweep is dependabot-auto-merge-sweep.yml, and its callers (schedule /
 # workflow_dispatch) are the only ones that grant `actions: write`.
 #
-# Adding a permission here is therefore a BREAKING change to every caller. If a
-# future step needs one, give it its own file rather than widening this one.
+# This file therefore declares no `permissions` at all: its jobs run with what
+# the calling job grants. Every caller grants the two write scopes above, and
+# the private callers also grant `checks: read`, `statuses: read` and
+# `actions: read`, without which their check results cannot be read. A block
+# here is a BREAKING change: listing less takes a caller's grant away, listing
+# more is a `startup_failure`. If a future step needs another permission, give
+# it its own file rather than widening this one.
 #
 # MANUAL REVIEW HAND-OFF. A PR this workflow will not merge used to be left with
 # no signal at all: no assignee, no label, nothing in anyone's queue. The last
 # step now assigns `review-assignee` and applies `review-label` when a human is
-# needed: a major or unclassified bump, failed or cancelled checks, a polling
-# timeout, or an auto-merge step that errored. Age-cooldown withholds and
+# needed: a major or unclassified bump, failed or cancelled checks, checks that
+# could not be read, a polling timeout, or an auto-merge step that errored. Age-cooldown withholds and
 # CI-still-running withholds (no required checks) are NOT handed off, because
 # sweep merges those once the cooldown expires or CI goes green. Assignment
 # and labelling need only `pull-requests: write`, which every caller already
@@ -104,10 +109,7 @@ on:
         default: needs-review
 
 # No `permissions` block on purpose: each job runs with exactly what the calling
-# job grants. A block here can only take away from that grant, and one listing
-# only the two write scopes left the private callers unable to read checks.
-# Every caller must grant `contents: write` and `pull-requests: write`. A private
-# caller must also grant `checks: read`, `statuses: read` and `actions: read`.
+# job grants. See "WHY THIS FILE IS PR MODE ONLY" above for what callers grant.
 
 jobs:
   auto-merge:
