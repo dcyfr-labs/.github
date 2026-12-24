@@ -67,6 +67,15 @@ jobs:
       pull-requests: write
 ```
 
+A private caller adds three read scopes, in both `permissions` blocks. On a
+private repo the token cannot read check results without them:
+
+```yaml
+      checks: read
+      statuses: read
+      actions: read
+```
+
 Sweep caller, `.github/workflows/dependabot-auto-merge-sweep.yml`:
 
 ```yaml
@@ -93,10 +102,11 @@ jobs:
 
 What bites if you shortcut this:
 
-- **Never add a permission to `dependabot-auto-merge.yml`.** Every PR-mode
-  caller grants exactly `contents: write` + `pull-requests: write`, so a third
-  permission breaks all of them at once. A step that needs more gets its own
-  file.
+- **Never add a `permissions` block to `dependabot-auto-merge.yml`.** It has
+  none, so each job runs with what its caller grants. A block that lists less
+  than a caller grants takes the rest away (this is how the private callers
+  lost their check results), and one that lists more than any caller grants
+  breaks that caller. A step that needs more gets its own file.
 - **The sweep caller must grant all three permissions.** Granting less fails
   at `startup_failure`, which is silent: no check, no annotation. Run a new
   sweep caller once with `gh workflow run "Dependabot auto-merge sweep"` and
@@ -121,8 +131,8 @@ again, and a merged PR drops out of the list.
 
 A PR that PR mode will not merge is assigned to `review-assignee` (default
 `dcyfr`) and labelled `review-label` (default `needs-review`, created on first
-use). That covers major or unclassified bumps, failed or cancelled checks, a
-polling timeout, and an errored merge step. Withholds are not assigned (the
+use). That covers major or unclassified bumps, failed or cancelled checks,
+checks that could not be read, a polling timeout, and an errored merge step. Withholds are not assigned (the
 age cooldown, or CI still running on a branch with no required checks),
 because sweep merges them later.
 
@@ -158,7 +168,11 @@ With none, it never arms auto-merge and looks at the PR's checks once:
 
 - all finished and green: merge now
 - any failed or cancelled: hand off for review
-- anything still running, or no checks reported yet: withhold
+- anything still running: withhold
+- the read failed, or listed no check but this workflow's own: warn "Could not
+  read checks" and hand off for review. On a private caller this usually means
+  the three read scopes above are missing. It can also happen if the job runs
+  before any other check has registered; the next sweep looks at that PR again
 
 It does not poll. On a private repo a waiting job bills Actions minutes for as
 long as CI runs. A withheld PR is merged by the next sweep, so **a repo whose
